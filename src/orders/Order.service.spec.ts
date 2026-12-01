@@ -282,6 +282,35 @@ describe('OrderService', () => {
     expect(res.currency).toBe('CDF');
   });
 
+  it('persiste le systemReference du fournisseur dans providerTxnId (réconciliation portail)', async () => {
+    prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+    provider.initPayment.mockResolvedValue({
+      paymentRef: 'our-ref',
+      providerTxnId: 'TXN-sys-123',
+    });
+
+    await service.createOrder('user-1', dto([{ ticketCategoryId: 'cat-1', quantity: 1 }]));
+
+    expect(prisma.order.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ providerTxnId: 'TXN-sys-123' }),
+      }),
+    );
+  });
+
+  it('repli : sans providerTxnId du fournisseur, on stocke notre référence', async () => {
+    prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+    provider.initPayment.mockResolvedValue({ paymentRef: 'provider-ref' });
+
+    await service.createOrder('user-1', dto([{ ticketCategoryId: 'cat-1', quantity: 1 }]));
+
+    expect(prisma.order.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ providerTxnId: 'provider-ref' }),
+      }),
+    );
+  });
+
   it('event CDF, prix 5000 qty 1 → charged 5000, fee 1000, organizer 4000 (taux 20%)', async () => {
     const cat = category({ id: 'cat-1', name: 'Standard', price: 5000, event: { ...category().event, priceCurrency: 'CDF' } });
     prisma.ticketCategory.findMany.mockResolvedValue([cat]);

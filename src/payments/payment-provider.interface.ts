@@ -43,6 +43,11 @@ export interface InitPaymentResult {
   paymentRef: string;
   // Présent UNIQUEMENT en checkout hébergé (modèle A). Absent en push (modèle B).
   paymentUrl?: string;
+  // Identifiant INTERNE du fournisseur pour cette transaction (ex. `systemReference`
+  // Araka `TXN-…`), seul cherchable sur son portail marchand → sert à la
+  // réconciliation (stocké dans `Order.providerTxnId`). Absent si le fournisseur ne
+  // l'expose pas à l'initiation.
+  providerTxnId?: string;
 }
 
 export interface CheckStatusResult {
