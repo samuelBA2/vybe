@@ -216,8 +216,12 @@ export class ArakaV1Provider implements PaymentProvider {
       throw new Error(`Araka a refusé l'initiation du paiement (${why}).`);
     }
     // Push Mobile Money : pas de page de paiement, l'acheteur valide sur son
-    // téléphone (demande de code PIN de l'opérateur).
-    return { paymentRef: input.paymentRef };
+    // téléphone (demande de code PIN de l'opérateur). On remonte le `systemReference`
+    // d'Araka (seul identifiant cherchable sur le portail marchand) pour la trace.
+    return {
+      paymentRef: input.paymentRef,
+      providerTxnId: data?.data?.systemReference,
+    };
   }
 
   async checkStatus(paymentRef: string): Promise<CheckStatusResult> {

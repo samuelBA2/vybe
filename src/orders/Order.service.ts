@@ -49,7 +49,7 @@ export class OrderService {
         const items = dto.items;
 
         // Le panier agrège déjà par catégorie : un doublon est une anomalie client.
-        const ids = items.map((i) => i.ticketCategoryId);
+        const ids = items.map((i) => i.ticketCategoryId); 
         if (new Set(ids).size !== ids.length) {
             throw new BadRequestException('Catégorie en double dans le panier.');
         }
@@ -149,7 +149,11 @@ export class OrderService {
 
         // Initiation du paiement HORS transaction (appel réseau : ne jamais retenir
         // une transaction Prisma ouverte pendant un appel externe).
-        let initResult: { paymentRef: string; paymentUrl?: string };
+        let initResult: {
+            paymentRef: string;
+            paymentUrl?: string;
+            providerTxnId?: string;
+        };
         try {
             initResult = await this.payment.initPayment({
                 paymentRef,
@@ -182,9 +186,12 @@ export class OrderService {
         }
 
         // Trace fournisseur sur toutes les commandes du checkout (réconciliation).
+        // On stocke l'identifiant INTERNE du fournisseur (ex. `systemReference` Araka),
+        // seul cherchable sur son portail marchand ; repli sur notre référence si le
+        // fournisseur ne l'expose pas.
         await this.prisma.order.updateMany({
             where: { paymentRef },
-            data: { providerTxnId: initResult.paymentRef },
+            data: { providerTxnId: initResult.providerTxnId ?? initResult.paymentRef },
         });
 
         // Modèle PUSH : pas de paymentUrl. Le client saisit opérateur + numéro, reçoit

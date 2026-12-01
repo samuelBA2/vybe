@@ -82,7 +82,11 @@ describe('ArakaV1Provider', () => {
       fetchMock.mockResolvedValueOnce(pending());
 
       const res = await provider.initPayment(payment);
-      expect(res).toEqual({ paymentRef: payment.paymentRef });
+      // On remonte le systemReference d'Araka (trace portail) en plus de notre réf.
+      expect(res).toEqual({
+        paymentRef: payment.paymentRef,
+        providerTxnId: 'TXN-1',
+      });
 
       const [tokenUrl, tokenInit] = fetchMock.mock.calls[0];
       expect(tokenUrl).toBe('https://araka.test/v1/auth/token');
@@ -190,7 +194,10 @@ describe('ArakaV1Provider', () => {
       fetchMock.mockResolvedValueOnce(pending());
       await expect(
         provider.initPayment({ ...payment, operator, phoneNumber }),
-      ).resolves.toEqual({ paymentRef: payment.paymentRef });
+      ).resolves.toEqual({
+        paymentRef: payment.paymentRef,
+        providerTxnId: 'TXN-1',
+      });
     });
 
     it('lève une erreur si Araka refuse la création (HTTP 400)', async () => {
