@@ -14,10 +14,12 @@ import { PaymentsService } from './payments.service';
 import { PaymentsConfigService } from './payments-config.service';
 import type { WebhookRequestContext } from './payment-provider.interface';
 
-// Endpoint PUBLIC (aucun JwtAuthGuard) : c'est le fournisseur (PawaPay) qui appelle.
-// L'authenticité repose sur la signature du corps, vérifiée dans le service
-// (fail-closed 401). On lit le corps BRUT (rawBody) : la signature RFC-9421 porte
-// sur les octets exacts reçus, pas sur le JSON re-sérialisé.
+// Endpoint PUBLIC (aucun JwtAuthGuard) : c'est le fournisseur (PawaPay/Araka) qui
+// appelle. La signature du corps est vérifiée dans le service ; si elle n'est pas
+// vérifiable, le callback n'est PAS rejeté mais la confirmation est déléguée à
+// checkStatus (source de vérité, appel authentifié) — un faux callback ne peut donc
+// pas valider un paiement. On lit le corps BRUT (rawBody) : la signature (RFC-9421
+// PawaPay, HMAC Araka) porte sur les octets exacts reçus, pas sur le JSON re-sérialisé.
 @Controller('payments')
 export class PaymentsController {
   constructor(

@@ -4,7 +4,7 @@ import {
   KeyObject,
   sign as cryptoSign,
 } from 'crypto';
-import { UnauthorizedException } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { PawaPayProvider } from './pawapay.provider';
 import { PaymentsService } from './payments.service';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -138,13 +138,32 @@ describe('PaymentsService.handleWebhook', () => {
     global.fetch = fetchMock as any;
   });
 
-  it('signature invalide → 401, sans re-vérification (checkStatus non appelé)', async () => {
+  it('signature non vérifiée → repli sur checkStatus (source de vérité), pas de 401', async () => {
+    // Headers vides = signature non vérifiable. On ne jette PLUS : la confirmation
+    // réelle passe par checkStatus (appel authentifié), donc un faux callback ne
+    // peut pas valider un paiement non confirmé par le fournisseur.
+    mockCheck('COMPLETED', '200');
     const { rawBody } = webhook();
-    await expect(service.handleWebhook(rawBody, {})).rejects.toBeInstanceOf(
-      UnauthorizedException,
-    );
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+
+    const res = await service.handleWebhook(rawBody, {});
+
+    expect(res).toEqual({ paymentRef: PAYMENT_REF, status: 'PAID' });
+    expect(fetchMock).toHaveBeenCalledTimes(1); // checkStatus bien appelé
+    expect(warn).toHaveBeenCalled(); // trace de la signature non vérifiée
+    warn.mockRestore();
+  });
+
+  it('signature non vérifiée + fournisseur NON payé (PROCESSING) → pas de billets', async () => {
+    // Un faux callback ne peut pas forcer un PAID : checkStatus fait foi.
+    mockCheck('PROCESSING');
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const { rawBody } = webhook();
+
+    const res = await service.handleWebhook(rawBody, {});
+
+    expect(res).toEqual({ paymentRef: PAYMENT_REF, status: 'PENDING' });
+    expect(tx.ticket.createMany).not.toHaveBeenCalled();
   });
 
   it('callback Araka (originatingTransactionId) → même résolution que depositId', async () => {

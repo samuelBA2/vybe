@@ -4,7 +4,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Prisma, $Enums } from '@prisma/client';
@@ -53,12 +52,19 @@ export class PaymentsService {
     headers: Record<string, string>,
     context?: WebhookRequestContext,
   ): Promise<{ paymentRef: string; status: WebhookOutcome }> {
-    // 1) Authenticité du callback (RFC-9421 côté PawaPay). Rejet = 401, on s'arrête.
-    // `context` (méthode/chemin/authority) permet de vérifier une signature qui
-    // couvre des composants dérivés (prod PawaPay).
-    if (!this.payment.verifyWebhookSignature(rawBody, headers, context)) {
-      throw new UnauthorizedException('Signature de webhook invalide.');
-    }
+    // 1) Authenticité du callback. `context` (méthode/chemin/authority) permet de
+    // vérifier une signature qui couvre des composants dérivés (prod PawaPay).
+    // On NE rejette PLUS un callback dont la signature n'est pas vérifiable : la
+    // confirmation réelle passe TOUJOURS par checkStatus (appel authentifié au
+    // fournisseur = source de vérité, cf. resolvePayment), donc un faux callback ne
+    // peut jamais valider un paiement que le fournisseur n'a pas confirmé. Une
+    // signature invalide ne fait que déléguer la confirmation à checkStatus au lieu
+    // de perdre le callback (le fournisseur ne le rejoue pas) ; on la trace.
+    const signatureOk = this.payment.verifyWebhookSignature(
+      rawBody,
+      headers,
+      context,
+    );
 
     // 2) Extraire NOTRE référence. PawaPay envoie `depositId` ; l'ancienne API
     // Araka `originatingTransactionId` ; l'API Araka v1 enveloppe le callback
@@ -80,6 +86,12 @@ export class PaymentsService {
     if (!paymentRef) {
       throw new BadRequestException(
         'Référence de paiement absente du webhook.',
+      );
+    }
+
+    if (!signatureOk) {
+      this.logger.warn(
+        `Webhook à signature non vérifiée (ref ${paymentRef}) : confirmation déléguée à checkStatus (source de vérité). Un faux callback ne peut pas valider un paiement.`,
       );
     }
 

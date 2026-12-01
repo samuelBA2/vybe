@@ -279,7 +279,11 @@ describe('ArakaV1Provider', () => {
   });
 
   describe('verifyWebhookSignature', () => {
-    // Vecteur de test publié dans la documentation Araka v1.
+    // ATTENTION : vecteur AUTO-GÉNÉRÉ (base64(HMAC-SHA256(secret, corps brut))),
+    // PAS un vecteur officiel Araka — ce test ne valide donc que la cohérence interne
+    // de l'implémentation, pas la conformité au vrai format de signature Araka (non
+    // confirmé en prod). La confirmation d'un paiement ne dépend pas de cette
+    // signature : elle passe par checkStatus (cf. PaymentsService.handleWebhook).
     const DOC_BODY =
       '{"responseCode":"200","responseDescription":"Approved","data":{"systemReference":"TXN-1097c3fee6b94b5cb50bbaeeeca75817","externalReference":"AIRTIME-ORDER-0001","statusName":"Approved","amount":5.00,"currency":"USD","providerReference":"AIR-REF-445566","deliveredAtUtc":"2026-04-30T11:00:08.0000000+00:00"}}';
     const DOC_SIGNATURE = 'AiYVZ1RNnqiQDikVwDIaaS8lyWo0fQE8ldow9RIOLPI=';
