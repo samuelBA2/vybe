@@ -186,12 +186,9 @@ export class OrderService {
         }
 
         // Trace fournisseur sur toutes les commandes du checkout (réconciliation).
-        // On stocke l'identifiant INTERNE du fournisseur (ex. `systemReference` Araka),
-        // seul cherchable sur son portail marchand ; repli sur notre référence si le
-        // fournisseur ne l'expose pas.
         await this.prisma.order.updateMany({
             where: { paymentRef },
-            data: { providerTxnId: initResult.providerTxnId ?? initResult.paymentRef },
+            data: { providerTxnId: initResult.paymentRef },
         });
 
         // Modèle PUSH : pas de paymentUrl. Le client saisit opérateur + numéro, reçoit

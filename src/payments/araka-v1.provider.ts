@@ -50,6 +50,8 @@ const PREFIX_TO_OPERATOR: Record<string, string> = {
   '81': 'MPESA',
   '82': 'MPESA',
   '83': 'MPESA',
+  '86': 'MPESA',
+  '80': 'ORANGE',
   '84': 'ORANGE',
   '85': 'ORANGE',
   '89': 'ORANGE',
