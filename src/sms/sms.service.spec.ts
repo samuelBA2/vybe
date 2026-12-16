@@ -24,4 +24,13 @@ describe('SmsService', () => {
   it('should be defined', () => {
     expect(service).toBeDefined();
   });
+
+  it('sendText envoie le texte tel quel au numéro donné', async () => {
+    const create = jest.fn().mockResolvedValue({ sid: 'SM1' });
+    (service as any).client = { messages: { create } };
+    await service.sendText('+243810000000', 'Vybe : test');
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ to: '+243810000000', body: 'Vybe : test' }),
+    );
+  });
 });

@@ -4,12 +4,14 @@ import { PrismaModule } from 'src/prisma/prisma.module';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { AuthModule } from 'src/auth/auth.module';
 import { MailModule } from 'src/mail/mail.module';
+import { SmsModule } from 'src/sms/sms.module';
 import { PAYMENT_PROVIDER } from './payment-provider.interface';
 import { PawaPayProvider } from './pawapay.provider';
 import { ArakaProvider } from './araka.provider';
 import { ArakaV1Provider } from './araka-v1.provider';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
+import { PaymentNotifier } from './payment-notifier.service';
 import { PaymentsConfigService } from './payments-config.service';
 import { PaymentsCleanupService } from './payments.cleanup';
 import { EarningsController } from './earnings.controller';
@@ -28,7 +30,7 @@ import { PayoutModerationService } from './payout-moderation.service';
 // ConfigModule est global (identifiants via ConfigService) ;
 // PrismaModule fournit PrismaService (audit PaymentProviderLog).
 @Module({
-  imports: [PrismaModule, AuthModule, MailModule],
+  imports: [PrismaModule, AuthModule, MailModule, SmsModule],
   controllers: [
     PaymentsController,
     EarningsController,
@@ -62,6 +64,7 @@ import { PayoutModerationService } from './payout-moderation.service';
       inject: [ConfigService, PrismaService],
     },
     PaymentsService,
+    PaymentNotifier,
     PaymentsConfigService,
     PaymentsCleanupService,
     EarningsService,

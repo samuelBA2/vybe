@@ -1,4 +1,4 @@
-import { Controller, Post, Get, Body, Param, Req, UseGuards } from "@nestjs/common";
+import { Controller, Post, Get, Body, Param, Req, UseGuards, Headers } from "@nestjs/common";
 import { JwtAuthGuard } from "src/auth/guards/jwt-auth.guard";
 import { RolesGuard } from "src/auth/guards/roles.guard";
 import { Roles } from "src/auth/decorators/roles.decorator";
@@ -12,8 +12,13 @@ export class OrdersController {
     constructor(private readonly ordersService: OrderService){}
 
     @Post()
-    async create(@Req() req, @Body() dto: CreateOrderDto) {
-        return this.ordersService.createOrder(req.user.sub, dto)
+    async create(
+        @Req() req,
+        @Body() dto: CreateOrderDto,
+        // I1 : optionnelle (compatibilité avec un front plus ancien).
+        @Headers('idempotency-key') idempotencyKey?: string,
+    ) {
+        return this.ordersService.createOrder(req.user.sub, dto, idempotencyKey)
     }
 
     // Polling du front après paiement (push Mobile Money). Scope à l'utilisateur

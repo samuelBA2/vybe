@@ -4,6 +4,7 @@ import { JwtAuthGuard } from 'src/auth/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
 import { MyTicketsService } from './MyTickets.service';
+import { MyCheckoutsService } from './MyCheckouts.service';
 import { TicketAssetService } from 'src/ticket-asset/ticket-asset.service';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -12,6 +13,7 @@ import { TicketAssetService } from 'src/ticket-asset/ticket-asset.service';
 export class MyTicketsController {
   constructor(
     private readonly myTicketsService: MyTicketsService,
+    private readonly myCheckoutsService: MyCheckoutsService,
     private readonly ticketAssets: TicketAssetService,
   ) {}
 
@@ -25,6 +27,13 @@ export class MyTicketsController {
   @Get('tickets/gifts')
   async myGifts(@Req() req) {
     return this.myTicketsService.getMyGifts(req.user.sub);
+  }
+
+  // GET /me/checkouts — tentatives d'achat non payées (carte « en cours », échec,
+  // expiration, vérification). Scope strict à l'utilisateur courant.
+  @Get('checkouts')
+  async myCheckouts(@Req() req) {
+    return this.myCheckoutsService.getMyCheckouts(req.user.sub);
   }
 
   // GET /me/tickets/:id/qr-token — token du billet (propriétaire uniquement).

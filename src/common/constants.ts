@@ -82,11 +82,20 @@ export const MAX_GIFTS_PER_CATEGORY = 10;
 export const USD_TO_CDF_RATE = Number(process.env.USD_TO_CDF_RATE ?? 2250); 
 
 // Délai (minutes) au-delà duquel une commande PENDING non payée est expirée par
-// le reaper. À garder > durée de vie du paiement côté fournisseur, pour ne jamais
-// expirer un paiement encore en cours de validation par l'acheteur.
+// le reaper (qui tourne toutes les 5 min → libération effective entre TTL et
+// TTL + 5 min). Calé sur l'analyse des paiements Araka v1 (réponse finale ≤ 3,6 min
+// observée) ; le reaper re-vérifie checkStatus avant d'expirer. Prod : env Render.
 export const PAYMENT_PENDING_TTL_MINUTES = Number(
-  process.env.PAYMENT_PENDING_TTL_MINUTES ?? 25,
+  process.env.PAYMENT_PENDING_TTL_MINUTES ?? 10,
 );
+
+// I1 : durée de conservation des clés d'idempotence de POST /order.
+export const CHECKOUT_REQUEST_RETENTION_HOURS = 24;
+
+// GET /me/checkouts : nombre max de checkouts non payés renvoyés (les plus récents).
+export const MY_CHECKOUTS_MAX = 20;
+// Durée de visibilité d'une carte FAILED / EXPIRED dans « Mes billets ».
+export const CHECKOUT_FAILED_VISIBLE_HOURS = 24;
 
 // Durée de cache (ms) du résultat de PawaPayProvider.getOperators() (appel
 // GET /v2/active-conf). GET /payments/config est un endpoint PUBLIC lu à

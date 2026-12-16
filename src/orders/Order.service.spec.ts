@@ -5,8 +5,10 @@ import {
   ForbiddenException,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
-import { OrderService } from './Order.service';
+import { Prisma } from '@prisma/client';
+import { OrderService, checkoutFingerprint } from './Order.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { PLATFORM_FEE_RATE } from 'src/common/constants';
 import { PaymentProvider } from 'src/payments/payment-provider.interface';
@@ -20,12 +22,14 @@ describe('OrderService', () => {
     $executeRaw: jest.Mock;
     order: { create: jest.Mock; updateMany: jest.Mock };
     ticket: { createMany: jest.Mock };
+    checkoutRequest: { create: jest.Mock; deleteMany: jest.Mock };
   };
   let prisma: {
     ticketCategory: { findMany: jest.Mock };
     ticket: { findMany: jest.Mock };
     user: { findUnique: jest.Mock };
     order: { updateMany: jest.Mock; findMany: jest.Mock };
+    checkoutRequest: { findUnique: jest.Mock };
     $transaction: jest.Mock;
   };
   let provider: {
@@ -43,6 +47,10 @@ describe('OrderService', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       ticket: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      checkoutRequest: {
+        create: jest.fn().mockResolvedValue({}),
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
     };
     prisma = {
       ticketCategory: { findMany: jest.fn() },
@@ -59,6 +67,7 @@ describe('OrderService', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         findMany: jest.fn(),
       },
+      checkoutRequest: { findUnique: jest.fn().mockResolvedValue(null) },
       // $transaction exécute le callback en lui injectant notre faux tx.
       // Un throw du callback se propage (en vrai, Prisma annulerait la transaction).
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(tx)),
@@ -396,6 +405,166 @@ describe('OrderService', () => {
     expect(tx.ticket.createMany).not.toHaveBeenCalled();
   });
 
+  describe('idempotence (I1, en-tête Idempotency-Key)', () => {
+    const KEY = '4f1c6a8e-2b7d-4c3a-9e5f-1a2b3c4d5e6f';
+
+    it('clé non UUID v4 → 400, rien de créé', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      await expect(service.createOrder('user-1', dto(), 'pas-un-uuid')).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(provider.initPayment).not.toHaveBeenCalled();
+    });
+
+    it('nouvelle clé → enregistrée DANS la transaction du checkout', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      await service.createOrder('user-1', dto(), KEY);
+      expect(tx.checkoutRequest.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ userId: 'user-1', key: KEY, fingerprint: expect.any(String), paymentRef: expect.any(String) }),
+      });
+      expect(provider.initPayment).toHaveBeenCalledTimes(1);
+    });
+
+    it('clé déjà vue, même panier → renvoie le checkout existant, sans stock ni nouveau push', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      // Premier appel : on capture l'empreinte enregistrée.
+      await service.createOrder('user-1', dto(), KEY);
+      const saved = tx.checkoutRequest.create.mock.calls[0][0].data;
+      provider.initPayment.mockClear();
+      prisma.$transaction.mockClear();
+      prisma.checkoutRequest.findUnique.mockResolvedValue({ ...saved });
+      prisma.order.findMany.mockResolvedValue([
+        { id: 'o1', paymentStatus: 'PENDING', currency: 'USD', chargedAmount: 200 },
+      ]);
+
+      const res = await service.createOrder('user-1', dto(), KEY);
+
+      expect(res).toEqual(expect.objectContaining({ paymentRef: saved.paymentRef, status: 'PENDING' }));
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(provider.initPayment).not.toHaveBeenCalled();
+    });
+
+    it('clé déjà vue pour un AUTRE panier → 422', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      prisma.checkoutRequest.findUnique.mockResolvedValue({ fingerprint: 'autre', paymentRef: 'ref-x' });
+      await expect(service.createOrder('user-1', dto(), KEY)).rejects.toBeInstanceOf(UnprocessableEntityException);
+      expect(provider.initPayment).not.toHaveBeenCalled();
+    });
+
+    it('course sur la même clé (P2002 dans la transaction) → renvoie le checkout du gagnant', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      tx.checkoutRequest.create.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: '5.22.0' }),
+      );
+      // 1er findUnique (avant transaction) : clé inconnue ; 2e (après P2002) : le gagnant.
+      prisma.checkoutRequest.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ fingerprint: checkoutFingerprint(dto()), paymentRef: 'ref-gagnant' });
+      prisma.order.findMany.mockResolvedValue([
+        { id: 'o9', paymentStatus: 'PENDING', currency: 'USD', chargedAmount: 200 },
+      ]);
+
+      const res = await service.createOrder('user-1', dto(), KEY);
+
+      expect(res).toEqual(expect.objectContaining({ paymentRef: 'ref-gagnant' }));
+      expect(provider.initPayment).not.toHaveBeenCalled();
+    });
+
+    it('I-1 : initiation en échec (502) → clé libérée DANS la compensation ; même clé → NOUVEAU checkout', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      // Mini-stockage CheckoutRequest : create/deleteMany (tx) et findUnique (prisma)
+      // partagent la même « table », pour observer l'effet réel sur le rejeu.
+      type Row = { userId: string; key: string; paymentRef: string };
+      const rows: Row[] = [];
+      const createdRefs: string[] = [];
+      tx.checkoutRequest.create.mockImplementation(
+        ({ data }: { data: Row }) => {
+          rows.push(data);
+          createdRefs.push(data.paymentRef);
+          return Promise.resolve(data);
+        },
+      );
+      tx.checkoutRequest.deleteMany.mockImplementation(
+        ({ where }: { where: { paymentRef: string } }) => {
+          const before = rows.length;
+          for (let i = rows.length - 1; i >= 0; i--) {
+            if (rows[i].paymentRef === where.paymentRef) rows.splice(i, 1);
+          }
+          return Promise.resolve({ count: before - rows.length });
+        },
+      );
+      prisma.checkoutRequest.findUnique.mockImplementation(
+        ({
+          where,
+        }: {
+          where: { userId_key: { userId: string; key: string } };
+        }) =>
+          Promise.resolve(
+            rows.find(
+              (r) =>
+                r.userId === where.userId_key.userId &&
+                r.key === where.userId_key.key,
+            ) ?? null,
+          ),
+      );
+      provider.initPayment.mockRejectedValueOnce(new Error('INIT 400'));
+
+      await expect(
+        service.createOrder('user-1', dto(), KEY),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+      const failedRef = createdRefs[0];
+      // Compensation : clé supprimée pour CE paymentRef, dans la même transaction
+      // que le passage FAILED.
+      expect(tx.checkoutRequest.deleteMany).toHaveBeenCalledWith({
+        where: { paymentRef: failedRef },
+      });
+      expect(rows).toHaveLength(0);
+
+      // Relance avec la même clé : nouveau checkout (nouvelle réservation, nouveau push).
+      const res = await service.createOrder('user-1', dto(), KEY);
+      expect(provider.initPayment).toHaveBeenCalledTimes(2);
+      expect(createdRefs).toHaveLength(2);
+      expect(res).toEqual(
+        expect.objectContaining({
+          paymentRef: createdRefs[1],
+          status: 'PENDING',
+        }),
+      );
+      expect(res.paymentRef).not.toBe(failedRef);
+    });
+
+    it("rejeu d'un checkout non-PENDING (FAILED après refus) → renvoyé tel quel, sans nouveau push (m3)", async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      prisma.checkoutRequest.findUnique.mockResolvedValue({
+        fingerprint: checkoutFingerprint(dto()),
+        paymentRef: 'ref-refuse',
+      });
+      prisma.order.findMany.mockResolvedValue([
+        {
+          id: 'o1',
+          paymentStatus: 'FAILED',
+          currency: 'USD',
+          chargedAmount: 200,
+        },
+      ]);
+
+      const res = await service.createOrder('user-1', dto(), KEY);
+
+      expect(res).toEqual(
+        expect.objectContaining({ paymentRef: 'ref-refuse', status: 'FAILED' }),
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(provider.initPayment).not.toHaveBeenCalled();
+      expect(payments.resolvePayment).not.toHaveBeenCalled();
+    });
+
+    it('sans en-tête → comportement inchangé (aucune écriture CheckoutRequest)', async () => {
+      prisma.ticketCategory.findMany.mockResolvedValue([category()]);
+      await service.createOrder('user-1', dto());
+      expect(tx.checkoutRequest.create).not.toHaveBeenCalled();
+      expect(prisma.checkoutRequest.findUnique).not.toHaveBeenCalled();
+    });
+  });
+
   describe('getPaymentStatus', () => {
     it('aucune commande pour cet utilisateur/référence → 404 (neutre)', async () => {
       prisma.order.findMany.mockResolvedValue([]);
@@ -442,12 +611,20 @@ describe('OrderService', () => {
       }));
     });
 
-    it('refusé/expiré → status FAILED', async () => {
+    it('toutes FAILED → status FAILED', async () => {
       prisma.order.findMany.mockResolvedValue([
         { id: 'o1', paymentStatus: 'FAILED', currency: 'USD', chargedAmount: 100 },
       ]);
       const res = await service.getPaymentStatus('user-1', 'ref-1');
       expect(res.status).toBe('FAILED');
+    });
+
+    it('toutes EXPIRED → status EXPIRED (jamais présenté comme un refus)', async () => {
+      prisma.order.findMany.mockResolvedValue([
+        { id: 'o1', paymentStatus: 'EXPIRED', currency: 'USD', chargedAmount: 100 },
+      ]);
+      const res = await service.getPaymentStatus('user-1', 'ref-1');
+      expect(res.status).toBe('EXPIRED');
     });
 
     it('mélange PAID + non payé → REVIEW (anomalie signalée)', async () => {

@@ -1,6 +1,7 @@
 import { Test } from '@nestjs/testing';
 import { MyTicketsController } from './MyTickets.controller';
 import { MyTicketsService } from './MyTickets.service';
+import { MyCheckoutsService } from './MyCheckouts.service';
 import { TicketAssetService } from 'src/ticket-asset/ticket-asset.service';
 import { JwtAuthGuard } from 'src/auth/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
@@ -15,6 +16,7 @@ describe('MyTicketsController', () => {
       controllers: [MyTicketsController],
       providers: [
         { provide: MyTicketsService, useValue: svc },
+        { provide: MyCheckoutsService, useValue: { getMyCheckouts: jest.fn() } },
         { provide: TicketAssetService, useValue: ticketAssets },
       ],
     })

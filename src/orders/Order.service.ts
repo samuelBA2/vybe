@@ -1,11 +1,14 @@
-import { Injectable, Inject, Logger, NotFoundException, ForbiddenException, BadRequestException, ConflictException, BadGatewayException } from "@nestjs/common";
-import { randomUUID } from "crypto";
+import { Injectable, Inject, Logger, NotFoundException, ForbiddenException, BadRequestException, ConflictException, BadGatewayException, UnprocessableEntityException } from "@nestjs/common";
+import { randomUUID, createHash } from "crypto";
+import { Prisma } from "@prisma/client";
+import { isUUID } from "class-validator";
 import { PrismaService } from "src/prisma/prisma.service";
 import { CreateOrderDto } from "./dto/CreateOrder.dto";
 import { PAYMENT_PROVIDER } from "src/payments/payment-provider.interface";
 import type { PaymentProvider } from "src/payments/payment-provider.interface";
 import { PaymentsService } from "src/payments/payments.service";
 import { splitAmount } from "src/common/money";
+import { aggregateCheckoutStatus } from "./checkout-status";
 
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -16,6 +19,17 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 // déclenche une re-vérification, pour afficher le résultat au plus vite, tout
 // en bloquant les polls anormalement rapprochés (onglets multiples, rafraîchis).
 const STATUS_RESOLVE_THROTTLE_MS = 2_500;
+
+// I1 : empreinte d'un panier. Une clé d'idempotence ne sert qu'à CE panier
+// (mêmes lignes, même opérateur, même numéro), indépendamment de l'ordre des lignes.
+export function checkoutFingerprint(dto: CreateOrderDto): string {
+    const items = [...dto.items]
+        .sort((a, b) => a.ticketCategoryId.localeCompare(b.ticketCategoryId))
+        .map((i) => [i.ticketCategoryId, i.quantity]);
+    return createHash('sha256')
+        .update(JSON.stringify({ items, operator: dto.operator, phoneNumber: dto.phoneNumber }))
+        .digest('hex');
+}
 
 @Injectable()
 export class OrderService {
@@ -30,7 +44,18 @@ export class OrderService {
         @Inject(PAYMENT_PROVIDER) private readonly payment: PaymentProvider,
         private readonly payments: PaymentsService,
     ){}
-    async createOrder(userId: string, dto: CreateOrderDto){
+    async createOrder(userId: string, dto: CreateOrderDto, idempotencyKey?: string){
+        // I1 : idempotence (double clic / renvoi réseau). Même clé + même panier =
+        // même checkout, renvoyé tel quel (ni stock, ni nouveau push).
+        let fingerprint: string | undefined;
+        if (idempotencyKey !== undefined) {
+            if (!isUUID(idempotencyKey, 4)) {
+                throw new BadRequestException('En-tête Idempotency-Key invalide (UUID attendu).');
+            }
+            fingerprint = checkoutFingerprint(dto);
+            const replay = await this.replayCheckout(userId, idempotencyKey, fingerprint);
+            if (replay) return replay;
+        }
 
         const buyer = await this.prisma.user.findUnique({
             where: { id: userId },
@@ -117,35 +142,57 @@ export class OrderService {
         // PENDING (AUCUN billet — ils ne sont générés qu'au passage PAID via webhook).
         // Si une seule catégorie manque de stock, le throw annule aussi les
         // réservations déjà faites (tout ou rien).
-        await this.prisma.$transaction(async (tx) => {
-            for (const line of lines) {
-                const { item, category } = line;
+        try {
+            await this.prisma.$transaction(async (tx) => {
+                // I1 : la clé est réclamée DANS la transaction du checkout. Une requête
+                // concurrente avec la même clé échoue ici (P2002) après notre commit.
+                if (idempotencyKey !== undefined) {
+                    await tx.checkoutRequest.create({
+                        data: { userId, key: idempotencyKey, fingerprint: fingerprint!, paymentRef },
+                    });
+                }
 
-                // Réservation atomique anti-survente.
-                const affected = await tx.$executeRaw`
-                UPDATE "TicketCategory"
-                SET "soldCount" = "soldCount" + ${item.quantity}
-                WHERE "id" = ${item.ticketCategoryId}
-                AND ("totalStock" IS NULL OR "soldCount" + ${item.quantity} <= "totalStock")`;
-                if (affected === 0) throw new ConflictException(`Stock insuffisant : ${category.name}`);
+                for (const line of lines) {
+                    const { item, category } = line;
 
-                await tx.order.create({
-                    data: {
-                        userId,
-                        ticketCategoryId: item.ticketCategoryId,
-                        quantity: item.quantity,
-                        unitPrice: line.unitPrice,
-                        totalAmount: line.totalAmount,
-                        platformFee: line.platformFee,
-                        organizerAmount: line.organizerAmount,
-                        currency,
-                        chargedAmount: line.chargedAmount,
-                        paymentRef,
-                        paymentStatus: 'PENDING',
-                    },
-                });
+                    // Réservation atomique anti-survente.
+                    const affected = await tx.$executeRaw`
+                    UPDATE "TicketCategory"
+                    SET "soldCount" = "soldCount" + ${item.quantity}
+                    WHERE "id" = ${item.ticketCategoryId}
+                    AND ("totalStock" IS NULL OR "soldCount" + ${item.quantity} <= "totalStock")`;
+                    if (affected === 0) throw new ConflictException(`Stock insuffisant : ${category.name}`);
+
+                    await tx.order.create({
+                        data: {
+                            userId,
+                            ticketCategoryId: item.ticketCategoryId,
+                            quantity: item.quantity,
+                            unitPrice: line.unitPrice,
+                            totalAmount: line.totalAmount,
+                            platformFee: line.platformFee,
+                            organizerAmount: line.organizerAmount,
+                            currency,
+                            chargedAmount: line.chargedAmount,
+                            paymentRef,
+                            paymentStatus: 'PENDING',
+                        },
+                    });
+                }
+            });
+        } catch (err) {
+            if (
+                idempotencyKey !== undefined &&
+                err instanceof Prisma.PrismaClientKnownRequestError &&
+                err.code === 'P2002'
+            ) {
+                // Course sur la même clé : l'autre requête a gagné ; notre transaction
+                // est annulée (stock rendu). On renvoie SON checkout.
+                const replay = await this.replayCheckout(userId, idempotencyKey, fingerprint!);
+                if (replay) return replay;
             }
-        });
+            throw err;
+        }
 
         // Initiation du paiement HORS transaction (appel réseau : ne jamais retenir
         // une transaction Prisma ouverte pendant un appel externe).
@@ -181,14 +228,23 @@ export class OrderService {
                     where: { paymentRef },
                     data: { paymentStatus: 'FAILED' },
                 });
+                // I1 : rien n'est parti chez le fournisseur → on libère la clé
+                // d'idempotence. Une relance avec la même clé crée un NOUVEAU checkout
+                // au lieu de rejouer ce checkout FAILED.
+                if (idempotencyKey !== undefined) {
+                    await tx.checkoutRequest.deleteMany({ where: { paymentRef } });
+                }
             });
             throw new BadGatewayException("Le paiement n'a pas pu être initié. Réessayez.");
         }
 
         // Trace fournisseur sur toutes les commandes du checkout (réconciliation).
+        // On stocke l'identifiant INTERNE du fournisseur (ex. `systemReference` Araka),
+        // seul cherchable sur son portail marchand ; repli sur notre référence si le
+        // fournisseur ne l'expose pas.
         await this.prisma.order.updateMany({
             where: { paymentRef },
-            data: { providerTxnId: initResult.paymentRef },
+            data: { providerTxnId: initResult.providerTxnId ?? initResult.paymentRef },
         });
 
         // Modèle PUSH : pas de paymentUrl. Le client saisit opérateur + numéro, reçoit
@@ -214,8 +270,8 @@ export class OrderService {
         // Auto-vérification : tant qu'une commande est PENDING, on re-vérifie
         // activement auprès du fournisseur (checkStatus via resolvePayment = source
         // de vérité) au lieu d'attendre le seul callback (qui peut ne jamais
-        // arriver : test local injoignable, callback perdu…) ou le reaper (jusqu'à
-        // 25 min). resolvePayment est idempotent : PENDING → no-op, DECLINED →
+        // arriver : test local injoignable, callback perdu…) ou le reaper (10 à
+        // 15 min). resolvePayment est idempotent : PENDING → no-op, DECLINED →
         // FAILED, COMPLETED → PAID + billets. Throttlé par référence pour ne pas
         // marteler le fournisseur à chaque poll ; on ne casse JAMAIS la lecture de
         // statut si le fournisseur est injoignable (le reaper reste le filet).
@@ -230,15 +286,7 @@ export class OrderService {
             }
         }
 
-        const statuses = orders.map((o) => o.paymentStatus);
-        let status: 'PENDING' | 'PAID' | 'FAILED' | 'REVIEW';
-        if (statuses.some((s) => s === 'PENDING')) status = 'PENDING';
-        else if (statuses.some((s) => s === 'REVIEW')) status = 'REVIEW';
-        else if (statuses.every((s) => s === 'PAID')) status = 'PAID';
-        // Terminal mixte (une partie PAID, une partie FAILED/EXPIRED) = anomalie
-        // (un checkout est payé d'un bloc) → résolution manuelle.
-        else if (statuses.some((s) => s === 'PAID')) status = 'REVIEW';
-        else status = 'FAILED'; // toutes FAILED/EXPIRED
+        const status = aggregateCheckoutStatus(orders.map((o) => o.paymentStatus));
 
         // Statut terminal atteint : plus rien à re-vérifier → on purge l'entrée de
         // throttle pour borner la Map aux seuls checkouts encore en cours.
@@ -262,6 +310,19 @@ export class OrderService {
             where: { userId, paymentRef },
             select: { id: true, paymentStatus: true, currency: true, chargedAmount: true },
         });
+    }
+
+    // I1 : état du checkout déjà créé avec cette clé ; null si la clé est inconnue.
+    // Clé connue mais panier différent → 422 (jamais deux paniers sous une clé).
+    private async replayCheckout(userId: string, key: string, fingerprint: string) {
+        const existing = await this.prisma.checkoutRequest.findUnique({
+            where: { userId_key: { userId, key } },
+        });
+        if (!existing) return null;
+        if (existing.fingerprint !== fingerprint) {
+            throw new UnprocessableEntityException("Clé d'idempotence déjà utilisée pour une autre commande.");
+        }
+        return this.getPaymentStatus(userId, existing.paymentRef);
     }
 
     // Throttle de l'auto-vérification : true au plus une fois par fenêtre
