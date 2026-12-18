@@ -286,6 +286,9 @@ model Order {
   @@index([ticketCategoryId, paymentStatus])
   // Webhook/reaper/status résolvent toutes les commandes d'un checkout par paymentRef.
   @@index([paymentRef])
+  // GET /me/checkouts : commandes d'un utilisateur, triées par date (Postgres
+  // n'indexe pas automatiquement la clé étrangère userId).
+  @@index([userId, createdAt])
 }
 
 // Idempotence de POST /order (I1) : une clé client (en-tête Idempotency-Key) =
@@ -371,6 +374,41 @@ model PaymentProviderLog {
   createdAt    DateTime @default(now())
 
   @@index([paymentRef])
+}
+
+// Notification de fin de paiement envoyée à l'acheteur (SMS ou e-mail) ou alerte
+// équipe. @@unique([paymentRef, kind]) = garantie d'envoi UNIQUE : le webhook, le
+// suivi du front et le reaper peuvent résoudre le même paiement en parallèle ; seul
+// celui qui insère la ligne envoie. On insère AVANT l'envoi (status SENT), puis on
+// passe à FAILED si Twilio/SendGrid échoue (pas de renvoi automatique en V1).
+model PaymentNotification {
+  id         String                  @id @default(uuid())
+  paymentRef String
+  kind       PaymentNotificationKind
+  channel    NotificationChannel
+  status     NotificationDelivery    @default(SENT)
+  error      String?
+  createdAt  DateTime                @default(now())
+
+  @@unique([paymentRef, kind])
+}
+
+enum PaymentNotificationKind {
+  PAID
+  FAILED
+  EXPIRED
+  REVIEW
+  REVIEW_TEAM
+}
+
+enum NotificationChannel {
+  SMS
+  EMAIL
+}
+
+enum NotificationDelivery {
+  SENT
+  FAILED
 }
 
 // Billet individuel (1 billet = 1 QR code)

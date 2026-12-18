@@ -98,4 +98,63 @@ describe('MailService — événements', () => {
     expect(msg.html).toContain('decision=reject');
     expect(msg.text).toContain('decision=reject');
   });
+
+  it('sendPaymentNotification : objet, texte, bouton, titre échappé', async () => {
+    await service.sendPaymentNotification('a@b.c', {
+      subject: 'Tes billets pour <Soirée> sont prêts',
+      heading: 'Paiement confirmé',
+      body: 'Paiement confirmé ! Tes 2 billet(s) pour <Soirée> sont dans Mes billets.',
+      buttonLabel: 'Voir mes billets',
+      buttonUrl: 'https://vybeplatform.app/tickets',
+    });
+    const msg = send.mock.calls[0][0];
+    expect(msg.to).toBe('a@b.c');
+    expect(msg.subject).toBe('Tes billets pour <Soirée> sont prêts');
+    expect(msg.text).toContain('https://vybeplatform.app/tickets');
+    expect(msg.html).toContain('&lt;Soirée&gt;');
+    expect(msg.html).not.toContain('<Soirée>');
+    expect(msg.html).toContain('href="https://vybeplatform.app/tickets"');
+  });
+
+  it('sendPaymentReviewAlert : objet avec la référence et toutes les infos de rapprochement', async () => {
+    await service.sendPaymentReviewAlert('team@vybe.app', {
+      paymentRef: 'abc123',
+      providerTxnId: 'SYS-9',
+      amount: 20,
+      currency: 'USD',
+      buyerId: 'u1',
+      buyerIdentifier: '+243810000000',
+      eventTitle: 'Soirée',
+      categories: 'VIP x2',
+      reason: 'Stock repris entre-temps',
+    });
+    const msg = send.mock.calls[0][0];
+    expect(msg.subject).toBe('[Vybe] Paiement à vérifier : abc123');
+    for (const s of [
+      'abc123',
+      'SYS-9',
+      '20',
+      'USD',
+      'u1',
+      '+243810000000',
+      'Soirée',
+      'VIP x2',
+      'Stock repris entre-temps',
+    ]) {
+      expect(msg.text).toContain(s);
+    }
+  });
+
+  it('sendPaymentNotification : une erreur SendGrid est propagée', async () => {
+    send.mockRejectedValueOnce(new Error('sendgrid down'));
+    await expect(
+      service.sendPaymentNotification('a@b.c', {
+        subject: 's',
+        heading: 'h',
+        body: 'b',
+        buttonLabel: 'l',
+        buttonUrl: 'https://x',
+      }),
+    ).rejects.toThrow();
+  });
 });

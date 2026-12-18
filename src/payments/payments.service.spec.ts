@@ -25,6 +25,7 @@ describe('PaymentsService.handleWebhook', () => {
   let privateKey: KeyObject;
   let publicPem: string;
   let fetchMock: jest.Mock;
+  let notifier: { notify: jest.Mock };
 
   // Le client de transaction (tx) passé au callback de $transaction.
   let tx: {
@@ -132,7 +133,12 @@ describe('PaymentsService.handleWebhook', () => {
       ),
     };
     provider = new PawaPayProvider(config as any, prisma as unknown as PrismaService);
-    service = new PaymentsService(prisma as unknown as PrismaService, provider);
+    notifier = { notify: jest.fn().mockResolvedValue(undefined) };
+    service = new PaymentsService(
+      prisma as unknown as PrismaService,
+      provider,
+      notifier as any,
+    );
 
     fetchMock = jest.fn();
     global.fetch = fetchMock as any;
@@ -387,6 +393,140 @@ describe('PaymentsService.handleWebhook', () => {
       expect(tx.ticket.createMany).toHaveBeenCalledTimes(1);
       expect(tx.ledgerEntry.createMany).toHaveBeenCalledTimes(1);
       expect(res).toEqual(expect.objectContaining({ status: 'PAID' }));
+    });
+  });
+
+  describe('notifications de fin de paiement', () => {
+    it('payé → notify(ref, PAID)', async () => {
+      mockCheck('COMPLETED', '200');
+      await service.resolvePayment(PAYMENT_REF);
+      expect(notifier.notify).toHaveBeenCalledWith(PAYMENT_REF, 'PAID', undefined);
+    });
+
+    it('refusé → notify(ref, FAILED)', async () => {
+      mockCheck('FAILED');
+      await service.resolvePayment(PAYMENT_REF);
+      expect(notifier.notify).toHaveBeenCalledWith(PAYMENT_REF, 'FAILED', undefined);
+    });
+
+    it('expiré par le reaper → notify(ref, EXPIRED)', async () => {
+      mockCheck('PROCESSING');
+      await service.resolvePayment(PAYMENT_REF, { expireStale: true });
+      expect(notifier.notify).toHaveBeenCalledWith(PAYMENT_REF, 'EXPIRED', undefined);
+    });
+
+    it('toujours en attente (sans expireStale) → aucune notification', async () => {
+      mockCheck('PROCESSING');
+      await service.resolvePayment(PAYMENT_REF);
+      expect(notifier.notify).not.toHaveBeenCalled();
+    });
+
+    it('divergence de montant → notify(ref, REVIEW, AMOUNT_MISMATCH)', async () => {
+      mockCheck('COMPLETED', '999');
+      await service.resolvePayment(PAYMENT_REF);
+      expect(notifier.notify).toHaveBeenCalledWith(PAYMENT_REF, 'REVIEW', 'AMOUNT_MISMATCH');
+    });
+
+    it('EXPIRED payé tard mais stock reparti → notify(ref, REVIEW, STOCK_TAKEN)', async () => {
+      prisma.order.findMany.mockResolvedValue([order({ paymentStatus: 'EXPIRED' })]);
+      mockCheck('COMPLETED', '200');
+      tx.$executeRaw.mockResolvedValue(0); // re-réservation impossible
+      await service.resolvePayment(PAYMENT_REF);
+      expect(notifier.notify).toHaveBeenCalledWith(PAYMENT_REF, 'REVIEW', 'STOCK_TAKEN');
+    });
+
+    // I-2 / d1 : on ne notifie FAILED / EXPIRED / REVIEW (montant) que si la
+    // transition a réellement eu lieu en base (count > 0). Sinon un appelant
+    // concurrent (webhook/poll) a déjà tranché, et sa notification fait foi.
+    it('expire avec 0 ligne modifiée (déjà PAID en concurrence) → aucune notification', async () => {
+      mockCheck('PROCESSING');
+      tx.order.updateMany.mockResolvedValue({ count: 0 });
+      const res = await service.resolvePayment(PAYMENT_REF, {
+        expireStale: true,
+      });
+      expect(res).toEqual(expect.objectContaining({ status: 'EXPIRED' }));
+      expect(notifier.notify).not.toHaveBeenCalled();
+    });
+
+    it('fail avec 0 ligne modifiée (déjà résolu en concurrence) → aucune notification', async () => {
+      mockCheck('FAILED');
+      tx.order.updateMany.mockResolvedValue({ count: 0 });
+      const res = await service.resolvePayment(PAYMENT_REF);
+      expect(res).toEqual(expect.objectContaining({ status: 'FAILED' }));
+      expect(notifier.notify).not.toHaveBeenCalled();
+    });
+
+    it('fail EXPIRED → FAILED (transition réelle, sans relâchement) → notify(ref, FAILED)', async () => {
+      prisma.order.findMany.mockResolvedValue([
+        order({ paymentStatus: 'EXPIRED' }),
+      ]);
+      mockCheck('FAILED');
+      // PENDING→FAILED ne matche pas (0), EXPIRED→FAILED matche (1).
+      tx.order.updateMany
+        .mockResolvedValueOnce({ count: 0 })
+        .mockResolvedValueOnce({ count: 1 });
+      await service.resolvePayment(PAYMENT_REF);
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(notifier.notify).toHaveBeenCalledWith(
+        PAYMENT_REF,
+        'FAILED',
+        undefined,
+      );
+    });
+
+    it('divergence de montant avec 0 ligne modifiée (déjà tranché) → aucune notification', async () => {
+      mockCheck('COMPLETED', '999');
+      prisma.order.updateMany.mockResolvedValue({ count: 0 });
+      const res = await service.resolvePayment(PAYMENT_REF);
+      expect(res).toEqual(expect.objectContaining({ status: 'REVIEW' }));
+      expect(notifier.notify).not.toHaveBeenCalled();
+    });
+
+    it('m18 : PAID tardif depuis un snapshot EXPIRED, stock dispo → notify(ref, PAID, undefined)', async () => {
+      prisma.order.findMany.mockResolvedValue([
+        order({ paymentStatus: 'EXPIRED' }),
+      ]);
+      tx.$executeRaw.mockResolvedValue(1); // re-réservation OK
+      mockCheck('COMPLETED', '200');
+      const res = await service.resolvePayment(PAYMENT_REF, {
+        expireStale: true,
+      });
+      expect(res).toEqual(expect.objectContaining({ status: 'PAID' }));
+      expect(notifier.notify).toHaveBeenCalledTimes(1);
+      expect(notifier.notify).toHaveBeenCalledWith(
+        PAYMENT_REF,
+        'PAID',
+        undefined,
+      );
+    });
+
+    it('m20 : ré-entrée idempotente sur commandes déjà terminales → aucune notification FAILED/EXPIRED', async () => {
+      // Snapshot déjà terminal : aucune transition conditionnelle ne matche.
+      tx.order.updateMany.mockResolvedValue({ count: 0 });
+
+      prisma.order.findMany.mockResolvedValue([
+        order({ paymentStatus: 'FAILED' }),
+      ]);
+      mockCheck('FAILED');
+      await service.resolvePayment(PAYMENT_REF);
+      await service.resolvePayment(PAYMENT_REF, { expireStale: true });
+
+      prisma.order.findMany.mockResolvedValue([
+        order({ paymentStatus: 'EXPIRED' }),
+      ]);
+      mockCheck('PROCESSING');
+      await service.resolvePayment(PAYMENT_REF, { expireStale: true });
+
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(notifier.notify).not.toHaveBeenCalled();
+    });
+
+    it('un notifier qui rejette ne casse pas la résolution', async () => {
+      notifier.notify.mockRejectedValue(new Error('boom'));
+      mockCheck('COMPLETED', '200');
+      await expect(service.resolvePayment(PAYMENT_REF)).resolves.toEqual(
+        expect.objectContaining({ status: 'PAID' }),
+      );
     });
   });
 });

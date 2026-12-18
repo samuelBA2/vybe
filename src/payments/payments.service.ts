@@ -9,6 +9,7 @@ import { randomUUID } from 'crypto';
 import { Prisma, $Enums } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { PAYMENT_PROVIDER } from './payment-provider.interface';
+import { PaymentNotifier, ReviewReason } from './payment-notifier.service';
 import type {
   PaymentProvider,
   WebhookRequestContext,
@@ -42,6 +43,7 @@ export class PaymentsService {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(PAYMENT_PROVIDER) private readonly payment: PaymentProvider,
+    private readonly notifier: PaymentNotifier,
   ) {}
 
   // Traite un callback fournisseur. On ne se fie JAMAIS au seul callback :
@@ -126,9 +128,12 @@ export class PaymentsService {
       );
     }
 
-    // Refusé : commandes PENDING → FAILED + stock relâché.
+    // Refusé : commandes PENDING → FAILED + stock relâché. On ne notifie que si
+    // NOUS avons fait la transition (sinon un appelant concurrent a déjà tranché,
+    // ex. PAID : jamais de N2 après N1).
     if (check.status === 'DECLINED') {
-      await this.fail(orders);
+      const changed = await this.fail(orders);
+      if (changed > 0) this.notifyOutcome(paymentRef, 'FAILED');
       return { paymentRef, status: 'FAILED' };
     }
 
@@ -137,7 +142,10 @@ export class PaymentsService {
       if (opts?.expireStale) {
         // Reaper : le paiement traîne au-delà du TTL sans être confirmé → on libère
         // le stock. EXPIRED (≠ FAILED) : un paiement tardif pourra re-honorer.
-        await this.expire(orders);
+        // Notification seulement si la transition a eu lieu : si le webhook/poll a
+        // payé pendant notre checkStatus, count = 0 → pas de N3 après N1.
+        const changed = await this.expire(orders);
+        if (changed > 0) this.notifyOutcome(paymentRef, 'EXPIRED');
         return { paymentRef, status: 'EXPIRED' };
       }
       return { paymentRef, status: 'PENDING' };
@@ -152,18 +160,42 @@ export class PaymentsService {
       // Paiement accepté mais montant incohérent : résolution manuelle (jamais de
       // billet/ledger sur un montant douteux). Un paiement accepté ne reste jamais
       // sans résolution → REVIEW.
-      await this.prisma.order.updateMany({
+      const { count } = await this.prisma.order.updateMany({
         where: { paymentRef, paymentStatus: { in: ['PENDING', 'EXPIRED'] } },
         data: { paymentStatus: 'REVIEW' },
       });
       this.logger.warn(
         `Divergence de montant (paymentRef=${paymentRef}) : confirmé=${check.amount} attendu=${expectedCharged} → REVIEW.`,
       );
+      // Déjà passé en REVIEW par un appelant concurrent → il a déjà notifié.
+      if (count > 0) {
+        this.notifyOutcome(paymentRef, 'REVIEW', 'AMOUNT_MISMATCH');
+      }
       return { paymentRef, status: 'REVIEW' };
     }
 
     // Paiement confirmé conforme : générer billets + ledger, passer PAID.
-    return { paymentRef, status: await this.fulfill(orders) };
+    const { outcome, reviewReason } = await this.fulfill(orders);
+    this.notifyOutcome(paymentRef, outcome, reviewReason);
+    return { paymentRef, status: outcome };
+  }
+
+  // Notification de l'issue (SMS/e-mail), APRÈS commit des transitions. Lancée sans
+  // l'attendre : la réponse au webhook / au poll ne doit pas attendre Twilio.
+  // PaymentNotifier ne rejette jamais ; le .catch est une ceinture de sécurité.
+  private notifyOutcome(
+    paymentRef: string,
+    outcome: WebhookOutcome,
+    reviewReason?: ReviewReason,
+  ): void {
+    if (outcome === 'PENDING') return;
+    void this.notifier
+      .notify(paymentRef, outcome, reviewReason)
+      .catch((err) =>
+        this.logger.warn(
+          `Notification ${outcome} (${paymentRef}) : ${String(err)}`,
+        ),
+      );
   }
 
   // Transition PAID atomique de toutes les commandes du checkout. Idempotent :
@@ -176,8 +208,11 @@ export class PaymentsService {
   // sérialise les appelants ; seul celui dont `count === 1` a effectué la transition
   // émet billets + ledger (via `settle`). Sans cette garde, deux résolutions
   // concurrentes créeraient des billets EN DOUBLE et créditeraient le ledger DEUX FOIS.
-  private async fulfill(orders: OrderWithEvent[]): Promise<WebhookOutcome> {
+  private async fulfill(
+    orders: OrderWithEvent[],
+  ): Promise<{ outcome: WebhookOutcome; reviewReason?: ReviewReason }> {
     let outcome: WebhookOutcome = 'PAID';
+    let reviewReason: ReviewReason | undefined;
     await this.prisma.$transaction(async (tx) => {
       for (const order of orders) {
         if (order.paymentStatus === 'PAID') continue; // déjà honorée (idempotence)
@@ -203,6 +238,7 @@ export class PaymentsService {
               data: { paymentStatus: 'REVIEW' },
             });
             outcome = 'REVIEW';
+            reviewReason = 'STOCK_TAKEN';
             continue;
           }
         } else if (order.paymentStatus === 'PENDING') {
@@ -219,6 +255,7 @@ export class PaymentsService {
             data: { paymentStatus: 'REVIEW' },
           });
           outcome = 'REVIEW';
+          reviewReason ??= 'UNEXPECTED_STATUS';
           continue;
         }
 
@@ -227,7 +264,7 @@ export class PaymentsService {
         await this.settle(tx, order);
       }
     });
-    return outcome;
+    return { outcome, reviewReason };
   }
 
   // Émet billets + 2 écritures ledger pour UNE commande dont la transition vers
@@ -283,7 +320,9 @@ export class PaymentsService {
   // Postgres sérialise les appelants ; seul celui dont `count === 1` a réellement
   // effectué la transition relâche le stock → jamais de double décrément. On ne se
   // fie donc PAS au statut du snapshot `order` (potentiellement périmé).
-  private async fail(orders: OrderWithEvent[]): Promise<void> {
+  // Renvoie le nombre de commandes réellement passées à FAILED (0 = rien à notifier).
+  private async fail(orders: OrderWithEvent[]): Promise<number> {
+    let changed = 0;
     await this.prisma.$transaction(async (tx) => {
       for (const order of orders) {
         const { count } = await tx.order.updateMany({
@@ -297,24 +336,29 @@ export class PaymentsService {
           UPDATE "TicketCategory"
           SET "soldCount" = "soldCount" - ${order.quantity}
           WHERE "id" = ${order.ticketCategoryId}`;
+          changed += count;
           continue;
         }
         // Sinon : une commande EXPIRED (stock déjà relâché par le reaper) passe
         // FAILED sans re-relâcher. Les autres statuts (PAID/REVIEW/déjà FAILED)
         // ne matchent aucun WHERE → laissés intacts.
-        await tx.order.updateMany({
+        const expired = await tx.order.updateMany({
           where: { id: order.id, paymentStatus: 'EXPIRED' },
           data: { paymentStatus: 'FAILED' },
         });
+        changed += expired.count;
       }
     });
+    return changed;
   }
 
   // Reaper : commandes PENDING abandonnées → EXPIRED + stock relâché. Idempotent
   // (même raisonnement que `fail`) : seul l'appelant dont l'`updateMany`
   // PENDING→EXPIRED a `count === 1` relâche le stock. Les commandes déjà EXPIRED
   // (stock déjà relâché) ou terminales ne matchent pas → ignorées.
-  private async expire(orders: OrderWithEvent[]): Promise<void> {
+  // Renvoie le nombre de commandes réellement passées à EXPIRED (0 = rien à notifier).
+  private async expire(orders: OrderWithEvent[]): Promise<number> {
+    let changed = 0;
     await this.prisma.$transaction(async (tx) => {
       for (const order of orders) {
         const { count } = await tx.order.updateMany({
@@ -326,9 +370,11 @@ export class PaymentsService {
           UPDATE "TicketCategory"
           SET "soldCount" = "soldCount" - ${order.quantity}
           WHERE "id" = ${order.ticketCategoryId}`;
+          changed += count;
         }
       }
     });
+    return changed;
   }
 
   private async log(paymentRef: string, rawBody: string): Promise<void> {

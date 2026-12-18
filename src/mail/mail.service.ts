@@ -5,6 +5,28 @@ import {
 } from '@nestjs/common';
 import sgMail from '@sendgrid/mail';
 import { ConfigService } from '@nestjs/config';
+import type { PaymentEmail } from 'src/payments/payment-notification-text';
+
+export interface PaymentReviewAlert {
+  paymentRef: string;
+  providerTxnId: string | null;
+  amount: number;
+  currency: string;
+  buyerId: string;
+  buyerIdentifier: string;
+  eventTitle: string;
+  categories: string;
+  reason: string;
+}
+
+// Échappement HTML (titres d'événements saisis par les organisateurs).
+const escapeHtmlText = (s: string) =>
+  s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 export interface ModerationEmailParams {
   to: string;
@@ -681,5 +703,76 @@ export class MailService {
         'Impossible de transmettre ta demande, réessaye.',
       );
     }
+  }
+
+  // Notification de fin de paiement à l'acheteur (comptes sans téléphone). Même
+  // gabarit que les autres mails Vybe. Lève en cas d'échec : l'appelant
+  // (PaymentNotifier) journalise sans jamais casser le paiement.
+  async sendPaymentNotification(
+    to: string,
+    email: PaymentEmail,
+  ): Promise<void> {
+    const msg = {
+      to,
+      from: {
+        email: process.env.SENDGRID_FROM_EMAIL!,
+        name: process.env.SENDGRID_FROM_NAME || 'Vybe Team',
+      },
+      subject: email.subject,
+      text: `${email.body}\n\n${email.buttonLabel} : ${email.buttonUrl}`,
+      html: `
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="UTF-8"/></head>
+<body style="margin:0;padding:0;background:#0d0d0d;font-family:'Helvetica Neue',Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#0d0d0d;padding:40px 0;">
+    <tr><td align="center">
+      <table width="560" cellpadding="0" cellspacing="0" style="background:#141414;border-radius:16px;overflow:hidden;">
+        <tr><td align="center" style="background:linear-gradient(135deg,#7B2FF7,#F107A3);padding:32px;">
+          <h1 style="color:#fff;margin:0;font-size:22px;">${escapeHtmlText(email.heading)}</h1>
+        </td></tr>
+        <tr><td style="padding:32px 40px;">
+          <p style="color:#ccc;font-size:15px;line-height:1.7;">${escapeHtmlText(email.body)}</p>
+          <p style="text-align:center;margin:28px 0 0;">
+            <a href="${escapeHtmlText(email.buttonUrl)}" style="display:inline-block;background:linear-gradient(135deg,#7B2FF7,#F107A3);color:#fff;text-decoration:none;font-weight:600;padding:12px 28px;border-radius:12px;">${escapeHtmlText(email.buttonLabel)}</a>
+          </p>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body></html>`,
+    };
+    await sgMail.send(msg);
+    this.logger.log(`Mail de paiement « ${email.heading} » envoyé à ${to}`);
+  }
+
+  // Alerte équipe : paiement accepté mais non honoré automatiquement (REVIEW).
+  // Texte brut factuel : sert au rapprochement sur le portail Araka.
+  async sendPaymentReviewAlert(
+    to: string,
+    a: PaymentReviewAlert,
+  ): Promise<void> {
+    const lines = [
+      `Paiement à vérifier (REVIEW) — remboursement ou attribution manuelle.`,
+      ``,
+      `Référence Vybe (paymentRef) : ${a.paymentRef}`,
+      `Référence Araka (providerTxnId) : ${a.providerTxnId ?? '—'}`,
+      `Montant : ${a.amount} ${a.currency}`,
+      `Acheteur : ${a.buyerId} (${a.buyerIdentifier})`,
+      `Événement : ${a.eventTitle}`,
+      `Catégories : ${a.categories}`,
+      `Raison : ${a.reason}`,
+    ];
+    const text = lines.join('\n');
+    await sgMail.send({
+      to,
+      from: {
+        email: process.env.SENDGRID_FROM_EMAIL!,
+        name: process.env.SENDGRID_FROM_NAME || 'Vybe Team',
+      },
+      subject: `[Vybe] Paiement à vérifier : ${a.paymentRef}`,
+      text,
+      html: `<pre style="font-family:monospace;font-size:14px;">${escapeHtmlText(text)}</pre>`,
+    });
+    this.logger.warn(`Alerte REVIEW envoyée pour ${a.paymentRef}`);
   }
 }

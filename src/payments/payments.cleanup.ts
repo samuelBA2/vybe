@@ -1,7 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { PAYMENT_PENDING_TTL_MINUTES } from 'src/common/constants';
+import {
+  CHECKOUT_REQUEST_RETENTION_HOURS,
+  PAYMENT_PENDING_TTL_MINUTES,
+} from 'src/common/constants';
 import { PaymentsService } from './payments.service';
 
 // Reaper d'expiration : filet de sécurité si l'acheteur abandonne ou si le callback
@@ -18,8 +21,23 @@ export class PaymentsCleanupService {
     private readonly payments: PaymentsService,
   ) {}
 
-  @Cron(CronExpression.EVERY_10_MINUTES)
+  @Cron(CronExpression.EVERY_5_MINUTES)
   async reapExpiredPayments(): Promise<void> {
+    // I1 : purge des clés d'idempotence périmées (un rejeu au-delà n'a plus de sens).
+    try {
+      await this.prisma.checkoutRequest.deleteMany({
+        where: {
+          createdAt: {
+            lt: new Date(
+              Date.now() - CHECKOUT_REQUEST_RETENTION_HOURS * 3_600_000,
+            ),
+          },
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`Purge CheckoutRequest impossible : ${String(err)}`);
+    }
+
     const cutoff = new Date(Date.now() - PAYMENT_PENDING_TTL_MINUTES * 60_000);
 
     // Un paymentRef par checkout : on dédoublonne pour ne résoudre chaque checkout

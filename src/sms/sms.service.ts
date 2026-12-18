@@ -20,4 +20,13 @@ export class SmsService {
       to,
     });
   }
+
+  // Texte libre (notifications de paiement). Même client/expéditeur que les OTP.
+  async sendText(to: string, text: string): Promise<void> {
+    await this.client.messages.create({
+      body: text,
+      from: this.config.get<string>('TWILIO_PHONE_NUMBER'),
+      to,
+    });
+  }
 }
